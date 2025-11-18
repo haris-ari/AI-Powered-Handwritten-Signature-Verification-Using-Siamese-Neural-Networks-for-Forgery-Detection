@@ -1,0 +1,207 @@
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+import cv2
+from tensorflow.keras.preprocessing.image import load_img, img_to_array
+from tensorflow.keras import layers, Input, models   # ✅ FIXED
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.callbacks import EarlyStopping  # ✅ You need this too
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay, classification_report, roc_curve, auc
+import tensorflow as tf
+DATASETS = {
+    "Handwritten": {
+        "base": "/kaggle/input/handwritten-signatures/dataset_signature_final/Dataset"
+    }
+}
+IMG_SIZE = (128, 128)
+
+# ============================================================
+# 2. HELPER: LOAD HANDWRITTEN DATASET
+# ============================================================
+# ============================================================
+def load_handwritten_dataset(base_path):
+    X, y = [], []
+    label_counter = 0
+
+    # dataset1, dataset2, ...
+    for subfolder in sorted(os.listdir(base_path)):
+        person_path = os.path.join(base_path, subfolder)
+        if not os.path.isdir(person_path):
+            continue
+
+        # each person folder
+        for person in os.listdir(person_path):
+            person_dir = os.path.join(person_path, person)
+            if not os.path.isdir(person_dir):
+                continue
+
+            for img_file in os.listdir(person_dir):
+                if img_file.lower().endswith((".png", ".jpg", ".jpeg")):
+                    img = cv2.imread(os.path.join(person_dir, img_file), cv2.IMREAD_GRAYSCALE)
+                    img = cv2.resize(img, (100, 100)) / 255.0
+                    X.append(img)
+                    y.append(label_counter)
+
+            label_counter += 1
+
+    X = np.array(X).reshape(-1, 100, 100, 1).astype("float32")
+    y = np.array(y)
+    print(f"[DEBUG] Loaded {len(X)} images from Handwritten dataset with {len(np.unique(y))} signers")
+    return X, y
+
+# ============================================================
+# 2. Pair Generator (Balanced Positives/Negatives)
+# ============================================================
+def make_pairs(X, y):
+    pairs_a, pairs_b, labels = [], [], []
+    num_classes = len(np.unique(y))
+    class_indices = {label: np.where(y == label)[0] for label in np.unique(y)}
+
+    for label in np.unique(y):
+        idxs = class_indices[label]
+        for i in idxs:
+            x1 = X[i]
+
+            # Positive pair
+            j = np.random.choice(idxs)
+            pairs_a.append(x1)
+            pairs_b.append(X[j])
+            labels.append(1)
+
+            # Negative pair
+            neg_label = np.random.choice([l for l in np.unique(y) if l != label])
+            k = np.random.choice(class_indices[neg_label])
+            pairs_a.append(x1)
+            pairs_b.append(X[k])
+            labels.append(0)
+
+    return np.array(pairs_a), np.array(pairs_b), np.array(labels)
+
+# ============================================================
+# 3. Embedding Network
+# ============================================================
+def build_embedding_network(input_shape=(100, 100, 1)):
+    model = models.Sequential([
+        layers.Conv2D(32, (3,3), activation="relu", input_shape=input_shape),
+        layers.BatchNormalization(),
+        layers.MaxPooling2D(),
+        layers.Conv2D(64, (3,3), activation="relu"),
+        layers.BatchNormalization(),
+        layers.MaxPooling2D(),
+        layers.Conv2D(128, (3,3), activation="relu"),
+        layers.BatchNormalization(),
+        layers.Flatten(),
+        layers.Dense(128, activation="relu"),
+        layers.Dropout(0.5),
+        layers.Dense(64, activation="relu")
+    ])
+    return model
+
+# ============================================================
+# 4. Contrastive Loss
+# ============================================================
+def contrastive_loss(y_true, y_pred, margin=1.0):
+    y_true = tf.cast(y_true, y_pred.dtype)
+    square_pred = tf.square(y_pred)
+    margin_square = tf.square(tf.maximum(margin - y_pred, 0))
+    return tf.reduce_mean(y_true * square_pred + (1 - y_true) * margin_square)
+
+# ============================================================
+# 5. Siamese Network
+# ============================================================
+def build_siamese_model(input_shape=(100,100,1)):
+    embedding_network = build_embedding_network(input_shape)
+
+    input_a = Input(input_shape)
+    input_b = Input(input_shape)
+
+    feat_a = embedding_network(input_a)
+    feat_b = embedding_network(input_b)
+
+    # L1 distance vector
+    L1_layer = layers.Lambda(lambda tensors: tf.abs(tensors[0] - tensors[1]))
+    L1_distance = L1_layer([feat_a, feat_b])
+
+    # Single similarity score
+    output = layers.Dense(1, activation="sigmoid")(L1_distance)
+
+    model = models.Model([input_a, input_b], output)
+    model.compile(optimizer="adam", loss=contrastive_loss, metrics=["accuracy"])
+    return model
+
+# ============================================================
+# 6. Run Handwritten Experiment
+# ============================================================
+def run_handwritten():
+    print("[INFO] Training on Handwritten dataset...")
+    base_path = "/kaggle/input/handwritten-signatures/dataset_signature_final/Dataset"
+    X, y = load_handwritten_dataset(base_path)
+
+    if len(X) == 0:
+        print("[ERROR] No images found for Handwritten dataset.")
+        return
+
+    A, B, labels = make_pairs(X, y)
+
+    # train/val/test split
+    A_train, A_test, B_train, B_test, y_train, y_test = train_test_split(
+        A, B, labels, test_size=0.2, random_state=42
+    )
+
+    model = build_siamese_model((100,100,1))
+    model.summary()
+
+    # training with early stopping
+    es = EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)
+
+    history = model.fit(
+        [A_train, B_train], y_train,
+        validation_split=0.2,
+        batch_size=32,
+        epochs=30,
+        callbacks=[es],
+        verbose=1
+    )
+
+    # evaluation
+    test_loss, test_acc = model.evaluate([A_test, B_test], y_test, verbose=1)
+    print(f"[RESULT] Handwritten Test Accuracy: {test_acc:.4f}, Loss: {test_loss:.4f}")
+
+    # plot training curve
+    plt.plot(history.history["loss"], label="train_loss")
+    plt.plot(history.history["val_loss"], label="val_loss")
+    plt.legend()
+    plt.title("Handwritten Training Curve")
+    plt.show()
+
+    # ROC Curve
+    y_pred_prob = model.predict([A_test, B_test]).ravel()
+    fpr, tpr, _ = roc_curve(y_test, y_pred_prob)
+    roc_auc = auc(fpr, tpr)
+    plt.figure(figsize=(6,6))
+    plt.plot(fpr, tpr, label=f"AUC = {roc_auc:.2f}")
+    plt.plot([0,1], [0,1], '--')
+    plt.title("ROC Curve"); plt.xlabel("FPR"); plt.ylabel("TPR"); plt.legend()
+    plt.show()
+
+    # Confusion Matrix & Report
+    y_pred = (y_pred_prob > 0.5).astype(int)
+    cm = confusion_matrix(y_test, y_pred)
+    disp = ConfusionMatrixDisplay(cm, display_labels=["Forged", "Genuine"])
+    disp.plot(cmap=plt.cm.Blues)
+    plt.title("Confusion Matrix")
+    plt.show()
+
+    print("Classification Report:\n", classification_report(
+        y_test, y_pred, target_names=["Forged", "Genuine"]
+    ))
+
+    # Save model
+    model.save("Handwritten_siamese_model.h5")
+    print("✅ Model saved as Handwritten_siamese_model.h5")
+
+# ============================================================
+# 6. RUN HANDWRITTEN
+# ============================================================
+run_handwritten()
