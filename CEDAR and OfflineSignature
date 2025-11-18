@@ -1,0 +1,209 @@
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.metrics import (
+    roc_curve, auc, confusion_matrix, ConfusionMatrixDisplay,
+    classification_report, precision_score, recall_score, f1_score
+)
+from sklearn.model_selection import train_test_split
+import tensorflow as tf
+from tensorflow.keras import layers, Model, Input
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.preprocessing.image import load_img, img_to_array
+# 2. DATASET PATHS
+DATASETS = {
+    "CEDAR": {
+        "genuine": "/kaggle/input/cedardataset/signatures/full_org",
+        "forged": "/kaggle/input/cedardataset/signatures/full_forg"
+    },
+    "Handwritten": {
+        "genuine": "/kaggle/input/handwritten-signatures/dataset_signature_final/Dataset/genuine",
+        "forged": "/kaggle/input/handwritten-signatures/dataset_signature_final/Dataset/forged"
+    },
+    "OfflineSig": {
+        "train": "/kaggle/input/signature-verification-dataset/sign_data/train",
+        "test": "/kaggle/input/signature-verification-dataset/sign_data/test"
+    }
+}
+IMG_SIZE = (128, 128)
+# 3. HELPER: LOAD IMAGES AND LABELS
+def load_dataset(path, dataset_name):
+    X, y = [], []
+
+    if dataset_name == "CEDAR":
+        folders = {"full_org": 1, "full_forg": 0}
+        base_path = "/kaggle/input/cedardataset/signatures"
+        for folder, label in folders.items():
+            folder_path = os.path.join(base_path, folder)
+            if not os.path.isdir(folder_path):
+                print(f"[WARNING] Folder not found: {folder_path}")
+                continue
+            for fname in os.listdir(folder_path):
+                fpath = os.path.join(folder_path, fname)
+                try:
+                    img = load_img(fpath, target_size=IMG_SIZE, color_mode="grayscale")
+                    arr = img_to_array(img) / 255.0
+                    X.append(arr); y.append(label)
+                except Exception as e:
+                    print(f"[ERROR] Could not load {fpath}: {e}")
+
+    elif dataset_name == "Handwritten":
+        folders = {"genuine": 1, "forged": 0}
+        base_path = "/kaggle/input/handwritten-signatures/dataset_signature_final/Dataset"
+        for folder, label in folders.items():
+            folder_path = os.path.join(base_path, folder)
+            if not os.path.isdir(folder_path):
+                print(f"[WARNING] Folder not found: {folder_path}")
+                continue
+            for fname in os.listdir(folder_path):
+                fpath = os.path.join(folder_path, fname)
+                try:
+                    img = load_img(fpath, target_size=IMG_SIZE, color_mode="grayscale")
+                    arr = img_to_array(img) / 255.0
+                    X.append(arr); y.append(label)
+                except Exception as e:
+                    print(f"[ERROR] Could not load {fpath}: {e}")
+
+    elif dataset_name == "OfflineSig":
+        # Both train + test dirs
+        for split in ["train", "test"]:
+            split_path = path[split]  # 👈 dictionary entry
+            for person in os.listdir(split_path):
+                person_path = os.path.join(split_path, person)
+                if not os.path.isdir(person_path):
+                    continue
+                label = 0 if person.endswith("_forg") else 1
+                for fname in os.listdir(person_path):
+                    fpath = os.path.join(person_path, fname)
+                    try:
+                        img = load_img(fpath, target_size=IMG_SIZE, color_mode="grayscale")
+                        arr = img_to_array(img) / 255.0
+                        X.append(arr); y.append(label)
+                    except Exception as e:
+                        print(f"[ERROR] Could not load {fpath}: {e}")
+
+    else:
+        raise ValueError(f"Unknown dataset: {dataset_name}")
+
+    print(f"[DEBUG] Loaded {len(X)} images from {dataset_name}")
+    return np.array(X), np.array(y)
+
+# 4. PAIR GENERATION FOR SIAMESE LEARNING
+def make_pairs(X, y):
+    pairs_a, pairs_b, labels = [], [], []
+    indices = {i: np.where(y == i)[0] for i in np.unique(y)}
+    
+    for i in range(len(X)):
+        x1, label1 = X[i], y[i]
+        
+        # Positive pair
+        j = np.random.choice(indices[label1])
+        pairs_a.append(x1)
+        pairs_b.append(X[j])
+        labels.append(1)
+        
+        # Negative pair
+        neg_label = np.random.choice([l for l in indices if l != label1])
+        k = np.random.choice(indices[neg_label])
+        pairs_a.append(x1)
+        pairs_b.append(X[k])
+        labels.append(0)
+    
+    return np.array(pairs_a), np.array(pairs_b), np.array(labels)
+
+# 5. EMBEDDING NETWORK FUNCTION
+def embedding_net(input_shape):
+    inp = Input(input_shape)
+    x = layers.Conv2D(64, 3, activation='relu')(inp)
+    x = layers.MaxPool2D()(x)
+    x = layers.Conv2D(128, 3, activation='relu')(x)
+    x = layers.MaxPool2D()(x)
+    x = layers.Flatten()(x)
+    x = layers.Dense(128, activation='relu')(x)
+    return Model(inp, x)
+
+# 6. FUNCTION TO TRAIN & EVALUATE PER DATASET
+def run_dataset(name):
+    print(f"\n### TRAINING ON {name.upper()} DATASET ###")
+    X, y = load_dataset(DATASETS[name], name)   # load raw images + labels
+    if len(X) == 0:
+        print(f"[ERROR] No images loaded for {name}! Check folder structure.")
+        return
+    
+    # 👉 Generate pairs for Siamese training
+    a, b, labels = make_pairs(X, y)
+
+    # Train/val/test split
+    a_train, a_temp, b_train, b_temp, y_train, y_temp = train_test_split(
+        a, b, labels, test_size=0.3, random_state=42
+    )
+    a_val, a_test, b_val, b_test, y_val, y_test = train_test_split(
+        a_temp, b_temp, y_temp, test_size=0.5, random_state=42
+    )
+
+    # Define Siamese Model INSIDE this function
+    input_shape = a_train.shape[1:]
+    emb_net = embedding_net(input_shape)
+
+    ia = Input(input_shape)
+    ib = Input(input_shape)
+    ea, eb = emb_net(ia), emb_net(ib)
+    dist = layers.Lambda(lambda x: tf.abs(x[0] - x[1]))([ea, eb])
+    out = layers.Dense(1, activation='sigmoid')(dist)
+
+    model = Model([ia, ib], out)   # ✅ model defined here
+    model.compile(
+        loss="binary_crossentropy",
+        optimizer=Adam(1e-4),
+        metrics=["accuracy"]
+    )
+
+    # Train
+    history = model.fit(
+        [a_train, b_train], y_train,
+        validation_data=([a_val, b_val], y_val),
+        batch_size=32, epochs=5, verbose=2
+    )
+
+    # Plot Metrics
+    plt.figure(figsize=(12,5))
+    plt.subplot(1,2,1)
+    plt.plot(history.history['loss'], label='Train Loss')
+    plt.plot(history.history['val_loss'], label='Val Loss')
+    plt.legend(); plt.title("Loss Curve")
+
+    plt.subplot(1,2,2)
+    plt.plot(history.history['accuracy'], label='Train Acc')
+    plt.plot(history.history['val_accuracy'], label='Val Acc')
+    plt.legend(); plt.title("Accuracy Curve")
+    plt.show()
+
+    # ROC Curve
+    y_pred_prob = model.predict([a_test, b_test]).ravel()
+    fpr, tpr, _ = roc_curve(y_test, y_pred_prob)
+    roc_auc = auc(fpr, tpr)
+    plt.figure(figsize=(6,6))
+    plt.plot(fpr, tpr, label=f"AUC = {roc_auc:.2f}")
+    plt.plot([0,1], [0,1], '--')
+    plt.title("ROC Curve"); plt.xlabel("FPR"); plt.ylabel("TPR"); plt.legend()
+    plt.show()
+
+    # Confusion Matrix & Report
+    y_pred = (y_pred_prob > 0.5).astype(int)
+    cm = confusion_matrix(y_test, y_pred)
+    disp = ConfusionMatrixDisplay(cm, display_labels=["Forged", "Genuine"])
+    disp.plot(cmap=plt.cm.Blues)
+    plt.title("Confusion Matrix")
+    plt.show()
+
+    print("Classification Report:\n", classification_report(
+        y_test, y_pred, target_names=["Forged", "Genuine"]
+    ))
+
+    # Save model
+    model.save(f"{name}_siamese_model.h5")
+    print(f"✅ Model saved as {name}_siamese_model.h5")
+
+# 7. RUN FOR EACH DATASET
+for ds in DATASETS:
+    run_dataset(ds)
