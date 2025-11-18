@@ -1,0 +1,2 @@
+# AI-Powered-Handwritten-Signature-Verification-Using-Siamese-Neural-Networks-for-Forgery-Detection
+AI-powered handwritten signature verification system using a Siamese Neural Network to detect genuine vs. forged signatures. Trained on multiple Kaggle datasets with contrastive learning, it generates deep embeddings for accurate verification and includes full preprocessing, training, and evaluation workflows.
